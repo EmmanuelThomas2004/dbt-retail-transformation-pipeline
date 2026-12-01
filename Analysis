@@ -1,0 +1,214 @@
+
+mkdir dbt-retail-transformation-pipeline
+cd dbt-retail-transformation-pipeline
+dbt init retail_analytics
+cd retail_analytics
+mkdir models\staging
+mkdir models\intermediate
+mkdir models\marts
+mkdir snapshots
+mkdir seeds
+
+@'
+version: 2
+
+sources:
+  - name: raw
+    database: RETAIL_ANALYTICS_DB
+    schema: RAW
+    tables:
+      - name: customers
+      - name: orders
+      - name: products
+      - name: order_items
+'@ | Set-Content models\staging\sources.yml
+
+@'
+WITH source AS (
+    SELECT * FROM {{ source('raw', 'customers') }}
+),
+cleaned AS (
+    SELECT
+        CUSTOMER_ID,
+        TRIM(CUSTOMER_NAME) AS CUSTOMER_NAME,
+        LOWER(TRIM(EMAIL)) AS EMAIL,
+        INITCAP(TRIM(CITY)) AS CITY,
+        UPDATED_AT
+    FROM source
+    WHERE CUSTOMER_ID IS NOT NULL
+)
+SELECT * FROM cleaned
+'@ | Set-Content models\staging\stg_customers.sql
+
+@'
+WITH source AS (
+    SELECT * FROM {{ source('raw', 'orders') }}
+)
+SELECT
+    ORDER_ID,
+    CUSTOMER_ID,
+    ORDER_DATE,
+    UPPER(TRIM(STATUS)) AS STATUS,
+    TOTAL_AMOUNT,
+    UPDATED_AT
+FROM source
+WHERE ORDER_ID IS NOT NULL
+'@ | Set-Content models\staging\stg_orders.sql
+
+@'
+WITH source AS (
+    SELECT * FROM {{ source('raw', 'products') }}
+)
+SELECT
+    PRODUCT_ID,
+    TRIM(PRODUCT_NAME) AS PRODUCT_NAME,
+    CATEGORY,
+    PRICE
+FROM source
+WHERE PRODUCT_ID IS NOT NULL
+'@ | Set-Content models\staging\stg_products.sql
+
+@'
+WITH source AS (
+    SELECT * FROM {{ source('raw', 'order_items') }}
+)
+SELECT
+    ORDER_ITEM_ID,
+    ORDER_ID,
+    PRODUCT_ID,
+    QUANTITY,
+    UNIT_PRICE,
+    QUANTITY * UNIT_PRICE AS LINE_AMOUNT
+FROM source
+WHERE ORDER_ITEM_ID IS NOT NULL
+'@ | Set-Content models\staging\stg_order_items.sql
+
+@'
+version: 2
+
+models:
+  - name: stg_customers
+    columns:
+      - name: customer_id
+        data_tests:
+          - unique
+          - not_null
+      - name: email
+        data_tests:
+          - not_null
+
+  - name: stg_orders
+    columns:
+      - name: order_id
+        data_tests:
+          - unique
+          - not_null
+      - name: customer_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('stg_customers')
+                field: customer_id
+
+  - name: stg_products
+    columns:
+      - name: product_id
+        data_tests:
+          - unique
+          - not_null
+
+  - name: stg_order_items
+    columns:
+      - name: order_item_id
+        data_tests:
+          - unique
+          - not_null
+      - name: order_id
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('stg_orders')
+                field: order_id
+'@ | Set-Content models\staging\schema.yml
+
+@'
+WITH orders AS (
+    SELECT * FROM {{ ref('stg_orders') }}
+),
+items AS (
+    SELECT * FROM {{ ref('stg_order_items') }}
+)
+SELECT
+    o.ORDER_ID,
+    o.CUSTOMER_ID,
+    o.ORDER_DATE,
+    o.STATUS,
+    COUNT(i.ORDER_ITEM_ID) AS TOTAL_ITEMS,
+    SUM(i.QUANTITY) AS TOTAL_QUANTITY,
+    SUM(i.LINE_AMOUNT) AS ORDER_REVENUE
+FROM orders o
+LEFT JOIN items i
+    ON o.ORDER_ID = i.ORDER_ID
+GROUP BY
+    o.ORDER_ID,
+    o.CUSTOMER_ID,
+    o.ORDER_DATE,
+    o.STATUS
+'@ | Set-Content models\intermediate\int_order_details.sql
+
+@'
+WITH orders AS (
+    SELECT * FROM {{ ref('int_order_details') }}
+),
+customers AS (
+    SELECT * FROM {{ ref('stg_customers') }}
+)
+SELECT
+    c.CUSTOMER_ID,
+    c.CUSTOMER_NAME,
+    c.CITY,
+    COUNT(o.ORDER_ID) AS TOTAL_ORDERS,
+    SUM(o.ORDER_REVENUE) AS TOTAL_REVENUE,
+    AVG(o.ORDER_REVENUE) AS AVERAGE_ORDER_VALUE,
+    MAX(o.ORDER_DATE) AS LAST_ORDER_DATE
+FROM customers c
+LEFT JOIN orders o
+    ON c.CUSTOMER_ID = o.CUSTOMER_ID
+GROUP BY
+    c.CUSTOMER_ID,
+    c.CUSTOMER_NAME,
+    c.CITY
+'@ | Set-Content models\marts\mart_customer_performance.sql
+
+@'
+WITH orders AS (
+    SELECT * FROM {{ ref('int_order_details') }}
+)
+SELECT
+    DATE_TRUNC('MONTH', ORDER_DATE) AS ORDER_MONTH,
+    COUNT(DISTINCT ORDER_ID) AS TOTAL_ORDERS,
+    SUM(ORDER_REVENUE) AS TOTAL_REVENUE,
+    SUM(TOTAL_QUANTITY) AS TOTAL_QUANTITY,
+    AVG(ORDER_REVENUE) AS AVERAGE_ORDER_VALUE
+FROM orders
+GROUP BY DATE_TRUNC('MONTH', ORDER_DATE)
+'@ | Set-Content models\marts\mart_monthly_sales.sql
+
+@'
+{% snapshot customers_snapshot %}
+{{
+    config(
+        target_schema='SNAPSHOTS',
+        unique_key='customer_id',
+        strategy='timestamp',
+        updated_at='updated_at'
+    )
+}}
+SELECT * FROM {{ ref('stg_customers') }}
+{% endsnapshot %}
+'@ | Set-Content snapshots\customers_snapshot.sql
+
+dbt debug
+dbt parse
+dbt test
+dbt build
